@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-ipa:
     runs-on: macos-15
@@ -45,3 +48,12 @@ jobs:
         with:
           name: DroidPlay-iOS-IPA
           path: ios-app/DroidPlay-unsigned.ipa
+
+      - name: Attach IPA to GitHub Release v1.0.0
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload v1.0.0 ios-app/DroidPlay-unsigned.ipa --clobber \
+            || gh release create v1.0.0 ios-app/DroidPlay-unsigned.ipa \
+               --title "DroidPlay v1.0.0 (iOS IPA)" \
+               --notes "iOS용 Android APK 설치 및 게임 스트리밍 앱 DroidPlay v1.0.0 무서명 IPA 빌드입니다."
