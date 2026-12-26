@@ -1,0 +1,31 @@
+services:
+  # 실제 Android 13 컨테이너 (Linux 호스트에 binder_linux 커널 모듈 필요)
+  redroid:
+    image: redroid/redroid:13.0.0-latest
+    container_name: droidplay-android
+    privileged: true
+    ports:
+      - "5555:5555"
+    volumes:
+      - redroid_data:/data
+    command:
+      - androidboot.redroid_width=1280
+      - androidboot.redroid_height=720
+      - androidboot.redroid_dpi=240
+      - androidboot.redroid_fps=60
+      - androidboot.redroid_gpu_mode=guest
+
+  # iOS 앱 / Safari PWA가 접속하는 DroidPlay APK 설치·스트리밍 서버
+  droidplay-server:
+    build: ./server
+    container_name: droidplay-server
+    ports:
+      - "8787:8787"
+    environment:
+      - PORT=8787
+    depends_on:
+      - redroid
+    restart: unless-stopped
+
+volumes:
+  redroid_data:

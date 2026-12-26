@@ -1,0 +1,140 @@
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const WebSocket = require('ws');
+const { server } = require('./index');
+
+function createSampleApk(targetPath) {
+  // Build a real ZIP archive with APK structure (AndroidManifest.xml, classes.dex, lib/arm64-v8a/libgame.so)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'apk-test-'));
+  fs.writeFileSync(path.join(tmpDir, 'AndroidManifest.xml'), 'dummy-manifest');
+  fs.writeFileSync(path.join(tmpDir, 'classes.dex'), 'dex\n035\0');
+  fs.mkdirSync(path.join(tmpDir, 'lib', 'arm64-v8a'), { recursive: true });
+  fs.writeFileSync(path.join(tmpDir, 'lib', 'arm64-v8a', 'libgame.so'), 'ELF');
+
+  execFileSync(
+    'python3',
+    [
+      '-c',
+      `import zipfile, os, sys
+src, dst = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zf:
+    for root, _, files in os.walk(src):
+        for f in files:
+            p = os.path.join(root, f)
+            zf.write(p, os.path.relpath(p, src))`,
+      tmpDir,
+      targetPath,
+    ],
+    { stdio: 'pipe' }
+  );
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+}
+
+async function run() {
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  console.log(`[test] Server booted on ${base}`);
+
+  try {
+    // 1. Status & apps
+    const status = await fetch(`${base}/api/status`).then((r) => r.json());
+    assert.strictEqual(status.ok, true);
+    assert.ok(['adb', 'demo'].includes(status.mode));
+    console.log(`[test] /api/status OK (mode=${status.mode})`);
+
+    const appsBefore = await fetch(`${base}/api/apps`).then((r) => r.json());
+    assert.strictEqual(appsBefore.ok, true);
+    assert.ok(Array.isArray(appsBefore.apps));
+
+    // 2. Upload & install sample APK
+    const sampleApkPath = path.join(os.tmpdir(), `GalaxyQuest-${Date.now()}.apk`);
+    createSampleApk(sampleApkPath);
+    const form = new FormData();
+    const apkBytes = fs.readFileSync(sampleApkPath);
+    form.append('apk', new Blob([apkBytes], { type: 'application/vnd.android.package-archive' }), 'GalaxyQuest.apk');
+
+    const installRes = await fetch(`${base}/api/apk/install`, {
+      method: 'POST',
+      body: form,
+    }).then((r) => r.json());
+    fs.unlinkSync(sampleApkPath);
+
+    assert.strictEqual(installRes.ok, true, `Install failed: ${JSON.stringify(installRes)}`);
+    assert.strictEqual(installRes.apk.hasManifest, true);
+    assert.strictEqual(installRes.apk.dexCount, 1);
+    assert.ok(installRes.apk.abis.includes('arm64-v8a'), 'Expected arm64-v8a ABI');
+    const pkg = installRes.app.packageName;
+    console.log(`[test] /api/apk/install OK (pkg=${pkg}, abis=${installRes.apk.abis.join(',')})`);
+
+    // 3. Reject non-APK upload
+    const badForm = new FormData();
+    badForm.append('apk', new Blob(['hello']), 'not-an-app.txt');
+    const badRes = await fetch(`${base}/api/apk/install`, { method: 'POST', body: badForm });
+    assert.strictEqual(badRes.status, 400);
+    console.log('[test] Reject non-APK upload OK');
+
+    // 4. Launch app
+    const launchRes = await fetch(`${base}/api/apps/${encodeURIComponent(pkg)}/launch`, {
+      method: 'POST',
+    }).then((r) => r.json());
+    assert.strictEqual(launchRes.ok, true);
+    assert.strictEqual(launchRes.app.packageName, pkg);
+    console.log('[test] /api/apps/:pkg/launch OK');
+
+    // 5. WebSocket stream hello + ping/pong + key input ack
+    await new Promise((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/stream`);
+      let gotHello = false;
+      let gotPong = false;
+      let gotAck = false;
+      const timer = setTimeout(() => reject(new Error('WS timeout')), 5000);
+
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString());
+        if (msg.type === 'hello') {
+          gotHello = true;
+          ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+          ws.send(JSON.stringify({ type: 'key', key: 'A' }));
+        } else if (msg.type === 'pong') {
+          gotPong = true;
+        } else if (msg.type === 'input_ack') {
+          gotAck = true;
+        }
+        if (gotHello && gotPong && gotAck) {
+          clearTimeout(timer);
+          ws.close();
+          resolve();
+        }
+      });
+      ws.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    console.log('[test] WebSocket /ws/stream hello + ping/pong + input_ack OK');
+
+    // 6. Stop & uninstall sample app to keep catalog clean
+    const stopRes = await fetch(`${base}/api/apps/${encodeURIComponent(pkg)}/stop`, {
+      method: 'POST',
+    }).then((r) => r.json());
+    assert.strictEqual(stopRes.ok, true);
+
+    const delRes = await fetch(`${base}/api/apps/${encodeURIComponent(pkg)}`, {
+      method: 'DELETE',
+    }).then((r) => r.json());
+    assert.strictEqual(delRes.ok, true);
+    console.log('[test] Stop & uninstall cleanup OK');
+    console.log('ALL TESTS PASSED');
+  } finally {
+    server.close();
+  }
+}
+
+run().catch((err) => {
+  console.error('TEST FAILED:', err);
+  process.exit(1);
+});

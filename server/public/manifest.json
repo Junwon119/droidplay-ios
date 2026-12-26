@@ -1,0 +1,10 @@
+{
+  "name": "DroidPlay — Android APK Runner for iOS",
+  "short_name": "DroidPlay",
+  "description": "iOS에서 Android APK를 설치하고 실시간으로 플레이하는 게임 런처",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0c0e11",
+  "theme_color": "#0c0e11"
+}

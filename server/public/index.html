@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="DroidPlay" />
+  <meta name="theme-color" content="#0c0e11" />
+  <meta name="description" content="iOS에서 Android APK 파일을 업로드해 설치하고 저지연 터치와 가상 게임패드로 플레이하는 DroidPlay 런처" />
+  <title>DroidPlay — iOS용 Android APK 게임 런처</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2322c55e'/%3E%3Crect x='5' y='9' width='22' height='14' rx='4' fill='none' stroke='%2305140a' stroke-width='2.4'/%3E%3Cpath d='M11 13v6M8 16h6' stroke='%2305140a' stroke-width='2.4' stroke-linecap='round'/%3E%3Ccircle cx='20.5' cy='14.5' r='1.5' fill='%2305140a'/%3E%3Ccircle cx='22.5' cy='17.5' r='1.5' fill='%2305140a'/%3E%3C/svg%3E" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Hardware Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
+            <rect x="2.5" y="5.5" width="19" height="13" rx="4" stroke="currentColor" stroke-width="1.8"/>
+            <path d="M8.5 9.5v5M6 12h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+            <circle cx="16.5" cy="10.8" r="1.15" fill="currentColor"/>
+            <circle cx="18.2" cy="13.2" r="1.15" fill="currentColor"/>
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">DroidPlay</h1>
+          <p class="brand-sub">Android APK Runner for iOS</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btn-adb-modal" class="status-pill" type="button" title="ADB 장치 연결 설정">
+          <span class="status-dot" id="status-dot"></span>
+          <span id="status-label">연결 확인 중…</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Primary Workspace -->
+    <main class="workspace">
+      <!-- Left / Top Column: APK Installer + Installed Games -->
+      <section class="panel library-panel" aria-label="APK 설치 및 게임 라이브러리">
+        <!-- APK Dropzone & Picker -->
+        <div class="installer-block">
+          <div class="section-head">
+            <h2>APK 설치</h2>
+            <span class="mono-meta" id="runtime-chip">ADB / REDROID</span>
+          </div>
+
+          <label for="apk-file-input" id="apk-dropzone" class="dropzone" tabindex="0">
+            <input id="apk-file-input" type="file" accept=".apk,application/vnd.android.package-archive" hidden />
+            <div class="dropzone-icon" aria-hidden="true">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+                <path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M4 15.5v2.5A2 2 0 0 0 6 20h12a2 2 0 0 0 2-2v-2.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>
+              </svg>
+            </div>
+            <div class="dropzone-copy">
+              <strong>.apk 파일 선택 또는 드래그</strong>
+              <span>iOS 파일 앱에서 APK를 고르면 자동으로 검증 후 설치합니다</span>
+            </div>
+          </label>
+
+          <div id="install-progress-wrap" class="progress-wrap hidden" aria-live="polite">
+            <div class="progress-head">
+              <span id="install-progress-label">APK 업로드 중…</span>
+              <span class="mono-meta" id="install-progress-pct">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="install-progress-bar" class="progress-bar"></div>
+            </div>
+          </div>
+
+          <div id="install-feedback" class="feedback-banner hidden" role="status"></div>
+        </div>
+
+        <!-- Installed Android Games List -->
+        <div class="library-block">
+          <div class="section-head">
+            <h2>설치된 안드로이드 앱</h2>
+            <button id="btn-refresh-apps" class="ghost-btn" type="button">새로고침</button>
+          </div>
+          <ul id="app-list" class="app-list" aria-live="polite"></ul>
+        </div>
+      </section>
+
+      <!-- Right / Main Stage: Live Android Viewport + Virtual Controller -->
+      <section class="panel stage-panel" aria-label="안드로이드 게임 화면">
+        <div class="stage-bar">
+          <div class="stage-info">
+            <strong id="active-app-name">실행 중인 게임 없음</strong>
+            <span class="mono-meta" id="active-app-pkg">왼쪽에서 APK를 설치하거나 게임을 실행하세요</span>
+          </div>
+
+          <div class="stage-controls">
+            <span class="telemetry mono-meta" id="telemetry-readout">60 FPS · 0 ms</span>
+            <button id="btn-toggle-pad" class="tool-btn active" type="button">패드</button>
+            <button id="btn-fullscreen" class="tool-btn" type="button">전체화면</button>
+            <button id="btn-stop-app" class="tool-btn danger hidden" type="button">종료</button>
+          </div>
+        </div>
+
+        <div id="viewport-shell" class="viewport-shell">
+          <!-- Real ADB stream image (shown in ADB mode) -->
+          <img id="adb-stream-img" class="stream-surface hidden" alt="실시간 Android 화면" draggable="false" />
+
+          <!-- Interactive virtual Android canvas (shown in Demo mode or Idle) -->
+          <canvas id="game-canvas" class="stream-surface" width="1280" height="720"></canvas>
+
+          <!-- Idle prompt overlay -->
+          <div id="idle-overlay" class="idle-overlay">
+            <div class="idle-card">
+              <p class="idle-eyebrow mono-meta">ANDROID RUNTIME READY</p>
+              <h3>iOS에서 안드로이드 게임 실행 준비 완료</h3>
+              <p class="idle-desc">
+                설치된 게임을 탭해 바로 플레이하거나, 보유 중인 <code>.apk</code> 파일을 업로드해 설치하세요.
+              </p>
+              <button id="btn-quick-launch" class="primary-btn" type="button">
+                데모 게임 바로 실행
+              </button>
+            </div>
+          </div>
+
+          <!-- Virtual Gamepad Overlay for iOS Touch -->
+          <div id="gamepad-overlay" class="gamepad-overlay hidden" aria-label="가상 게임패드">
+            <div class="dpad" role="group" aria-label="방향 패드">
+              <button class="pad-key d-up" data-key="UP" type="button" aria-label="위">▲</button>
+              <button class="pad-key d-left" data-key="LEFT" type="button" aria-label="왼쪽">◀</button>
+              <button class="pad-key d-right" data-key="RIGHT" type="button" aria-label="오른쪽">▶</button>
+              <button class="pad-key d-down" data-key="DOWN" type="button" aria-label="아래">▼</button>
+            </div>
+
+            <div class="abxy" role="group" aria-label="액션 버튼">
+              <button class="pad-key act-y" data-key="Y" type="button">Y</button>
+              <button class="pad-key act-x" data-key="X" type="button">X</button>
+              <button class="pad-key act-b" data-key="B" type="button">B</button>
+              <button class="pad-key act-a" data-key="A" type="button">A</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Android Navigation Bar -->
+        <div class="android-navbar" role="toolbar" aria-label="안드로이드 시스템 탐색 바">
+          <button class="nav-btn" data-key="BACK" type="button">◁ 뒤로</button>
+          <button class="nav-btn" data-key="HOME" type="button">○ 홈</button>
+          <button class="nav-btn" data-key="RECENTS" type="button">▢ 최근 앱</button>
+          <div class="fps-control">
+            <label for="fps-select" class="mono-meta">STREAM</label>
+            <select id="fps-select" aria-label="스트림 프레임레이트">
+              <option value="8">8 FPS</option>
+              <option value="12" selected>12 FPS</option>
+              <option value="20">20 FPS</option>
+              <option value="30">30 FPS</option>
+            </select>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- ADB Connection Modal -->
+  <div id="adb-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="adb-modal-title">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <h2 id="adb-modal-title">Android 호스트(ADB) 연결</h2>
+        <button id="btn-close-modal" class="ghost-btn" type="button">닫기</button>
+      </div>
+      <p class="modal-desc">
+        Docker Redroid(<code>redroid:5555</code> 또는 <code>127.0.0.1:5555</code>)나 무선 디버깅이 켜진 Android 기기 주소를 입력하면 실제 Android에 APK가 설치되고 화면이 스트리밍됩니다.
+      </p>
+
+      <form id="adb-connect-form" class="modal-form">
+        <label for="adb-address-input">ADB 호스트 주소 (IP:포트)</label>
+        <div class="input-row">
+          <input id="adb-address-input" type="text" placeholder="127.0.0.1:5555" value="127.0.0.1:5555" autocomplete="off" />
+          <button id="btn-adb-submit" class="primary-btn" type="submit">연결</button>
+        </div>
+      </form>
+
+      <div id="adb-modal-result" class="feedback-banner hidden"></div>
+
+      <div class="modal-foot">
+        <span class="mono-meta" id="adb-current-serial">현재 모드: 가상 데모</span>
+        <button id="btn-adb-disconnect" class="ghost-btn danger-text" type="button">연결 해제</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
