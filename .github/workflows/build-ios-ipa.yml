@@ -36,6 +36,12 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             clean build
 
+      - name: Verify Info.plist and AppIcon inside bundle
+        working-directory: ios-app
+        run: |
+          plutil -p build/Build/Products/Release-iphoneos/DroidPlay.app/Info.plist
+          ls -la build/Build/Products/Release-iphoneos/DroidPlay.app/
+
       - name: Package unsigned DroidPlay.ipa
         working-directory: ios-app
         run: |
@@ -49,11 +55,11 @@ jobs:
           name: DroidPlay-iOS-IPA
           path: ios-app/DroidPlay-unsigned.ipa
 
-      - name: Attach IPA to GitHub Release v1.0.0
+      - name: Attach IPA to GitHub Release v1.0.1
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload v1.0.0 ios-app/DroidPlay-unsigned.ipa --clobber \
-            || gh release create v1.0.0 ios-app/DroidPlay-unsigned.ipa \
-               --title "DroidPlay v1.0.0 (iOS IPA)" \
-               --notes "iOS용 Android APK 설치 및 게임 스트리밍 앱 DroidPlay v1.0.0 무서명 IPA 빌드입니다."
+          gh release upload v1.0.1 ios-app/DroidPlay-unsigned.ipa --clobber \
+            || gh release create v1.0.1 ios-app/DroidPlay-unsigned.ipa \
+               --title "DroidPlay v1.0.1 (iOS IPA)" \
+               --notes "iOS 홈 화면 표시 및 아이콘 누락 수정(Info.plist 보존 + AppIcon 에셋 추가)이 반영된 무서명 IPA 빌드입니다."
