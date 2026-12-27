@@ -4,7 +4,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const WebSocket = require('ws');
-const { server } = require('./index');
+const { server, setPin } = require('./index');
 
 function createSampleApk(targetPath) {
   // Build a real ZIP archive with APK structure (AndroidManifest.xml, classes.dex, lib/arm64-v8a/libgame.so)
@@ -128,6 +128,51 @@ async function run() {
     }).then((r) => r.json());
     assert.strictEqual(delRes.ok, true);
     console.log('[test] Stop & uninstall cleanup OK');
+
+    // 7. PIN protection for external remote tunnel mode
+    setPin('246810');
+    const blockedStatus = await fetch(`${base}/api/status`);
+    assert.strictEqual(blockedStatus.status, 401);
+
+    const wrongLogin = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: '000000' }),
+    });
+    assert.strictEqual(wrongLogin.status, 401);
+
+    const okLogin = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pin: '246810' }),
+    }).then((r) => r.json());
+    assert.strictEqual(okLogin.ok, true);
+    assert.ok(okLogin.token && okLogin.token.length >= 32);
+
+    const authedStatus = await fetch(`${base}/api/status`, {
+      headers: { Authorization: `Bearer ${okLogin.token}` },
+    }).then((r) => r.json());
+    assert.strictEqual(authedStatus.ok, true);
+    assert.strictEqual(authedStatus.pinProtected, true);
+
+    await new Promise((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/stream?token=${encodeURIComponent(okLogin.token)}`);
+      const timer = setTimeout(() => reject(new Error('Authed WS timeout')), 5000);
+      ws.on('message', (data) => {
+        const msg = JSON.parse(data.toString());
+        if (msg.type === 'hello') {
+          clearTimeout(timer);
+          ws.close();
+          resolve();
+        }
+      });
+      ws.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    setPin('');
+    console.log('[test] PIN lock + token login + authenticated WS OK');
     console.log('ALL TESTS PASSED');
   } finally {
     server.close();

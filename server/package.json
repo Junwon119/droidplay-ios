@@ -5,6 +5,7 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
+    "remote": "node src/remoteLauncher.js",
     "test": "node src/test-smoke.js"
   },
   "dependencies": {
@@ -12,5 +13,8 @@
     "express": "^4.21.2",
     "multer": "^2.5.0",
     "ws": "^8.18.0"
+  },
+  "optionalDependencies": {
+    "sharp": "^0.35.6"
   }
 }

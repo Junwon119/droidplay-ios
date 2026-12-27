@@ -1,5 +1,6 @@
 node_modules/
 server/uploads/
+server/bin/
 .DS_Store
 *.log
 ios-app/build/

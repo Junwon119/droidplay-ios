@@ -399,18 +399,18 @@ class AdbManager {
     return { mode: 'adb', handled: true };
   }
 
-  captureScreenPng() {
+  _spawnAdbBinary(args, timeoutMs = 4000) {
     return new Promise((resolve, reject) => {
       if (!this.activeSerial) {
         return reject(new Error('No ADB device connected'));
       }
-      const proc = spawn(this.adbBin, ['-s', this.activeSerial, 'exec-out', 'screencap', '-p']);
+      const proc = spawn(this.adbBin, ['-s', this.activeSerial, ...args]);
       const chunks = [];
       let errText = '';
       const timer = setTimeout(() => {
         proc.kill('SIGKILL');
         reject(new Error('screencap timeout'));
-      }, 4000);
+      }, timeoutMs);
 
       proc.stdout.on('data', (d) => chunks.push(d));
       proc.stderr.on('data', (d) => {
@@ -428,6 +428,73 @@ class AdbManager {
         reject(err);
       });
     });
+  }
+
+  captureScreenPng() {
+    return this._spawnAdbBinary(['exec-out', 'screencap', '-p'], 4000);
+  }
+
+  async captureFrame(quality = 'mobile') {
+    let sharpLib = null;
+    try {
+      sharpLib = require('sharp');
+    } catch (_) {
+      sharpLib = null;
+    }
+
+    if (quality === 'png' || !sharpLib) {
+      return this.captureScreenPng();
+    }
+
+    const maxWidth = quality === 'hd' ? 1280 : 960;
+    const jpegQuality = quality === 'hd' ? 76 : 60;
+
+    // Fast path: raw uncompressed RGBA framebuffer avoids slow Android-side PNG compression
+    if (this._rawScreencapSupported !== false) {
+      try {
+        const raw = await this._spawnAdbBinary(['exec-out', 'screencap'], 3500);
+        if (raw.length >= 16) {
+          const width = raw.readUInt32LE(0);
+          const height = raw.readUInt32LE(4);
+          const format = raw.readUInt32LE(8);
+          const pixelBytes = width * height * 4;
+          const headerLen = raw.length - pixelBytes;
+
+          if (
+            width > 0 &&
+            width <= 4096 &&
+            height > 0 &&
+            height <= 4096 &&
+            (format === 1 || format === 2) &&
+            (headerLen === 12 || headerLen === 16)
+          ) {
+            this.screenSize = { width, height };
+            const pixels = raw.subarray(headerLen, headerLen + pixelBytes);
+            return await sharpLib(pixels, {
+              raw: { width, height, channels: 4 },
+            })
+              .resize({ width: maxWidth, withoutEnlargement: true })
+              .jpeg({ quality: jpegQuality, mozjpeg: false })
+              .toBuffer();
+          }
+        }
+        this._rawScreencapSupported = false;
+      } catch (_) {
+        this._rawScreencapSupported = false;
+      }
+    }
+
+    // Fallback: screencap -p compressed to JPEG on host CPU
+    const png = await this.captureScreenPng();
+    const img = sharpLib(png);
+    const meta = await img.metadata().catch(() => null);
+    if (meta && meta.width && meta.height) {
+      this.screenSize = { width: meta.width, height: meta.height };
+    }
+    return img
+      .resize({ width: maxWidth, withoutEnlargement: true })
+      .jpeg({ quality: jpegQuality, mozjpeg: false })
+      .toBuffer();
   }
 }
 

@@ -1,6 +1,8 @@
 const http = require('http');
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
+const crypto = require('crypto');
 const express = require('express');
 const cors = require('cors');
 const multer = require('multer');
@@ -13,12 +15,97 @@ const HOST = process.env.HOST || '0.0.0.0';
 const UPLOAD_DIR = path.join(__dirname, '..', 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 
+// Optional PIN protection (automatically enabled when started in remote tunnel mode)
+let activePin = (process.env.DROIDPLAY_PIN || '').trim();
+const sessionSecret = crypto.randomBytes(32).toString('hex');
+let publicRemoteUrl = null;
+
+function computeTokenForPin(pin) {
+  return crypto.createHmac('sha256', sessionSecret).update(`dp:${pin}`).digest('hex');
+}
+
+function parseCookies(cookieHeader) {
+  const out = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
+    }
+  }
+  return out;
+}
+
+function extractRequestToken(req) {
+  const auth = req.headers.authorization || '';
+  if (auth.startsWith('Bearer ')) return auth.slice(7).trim();
+  if (req.headers['x-droidplay-token']) return String(req.headers['x-droidplay-token']).trim();
+  const cookies = parseCookies(req.headers.cookie || '');
+  if (cookies.dp_token) return cookies.dp_token;
+  try {
+    const u = new URL(req.url, 'http://localhost');
+    const q = u.searchParams.get('token');
+    if (q) return q;
+  } catch (_) {}
+  return '';
+}
+
+function isAuthorized(req) {
+  if (!activePin) return true;
+  const expected = computeTokenForPin(activePin);
+  const supplied = extractRequestToken(req);
+  if (!supplied || supplied.length !== expected.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(supplied), Buffer.from(expected));
+}
+
+function verifyPin(candidate) {
+  if (!activePin) return true;
+  const a = Buffer.from(String(candidate || '').trim());
+  const b = Buffer.from(activePin);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 const app = express();
 const adb = new AdbManager();
 
 app.use(cors());
 app.use(express.json({ limit: '4mb' }));
 app.use(express.static(path.join(__dirname, '..', 'public')));
+
+// --- Auth Endpoints (public) ---
+
+app.get('/api/auth/status', (req, res) => {
+  res.json({
+    ok: true,
+    pinRequired: Boolean(activePin),
+    authenticated: isAuthorized(req),
+  });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  if (!activePin) {
+    return res.json({ ok: true, pinRequired: false, token: '' });
+  }
+  const pin = req.body?.pin;
+  if (!verifyPin(pin)) {
+    return res.status(401).json({ ok: false, error: 'PIN 번호가 일치하지 않습니다.' });
+  }
+  const token = computeTokenForPin(activePin);
+  res.setHeader('Set-Cookie', `dp_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800`);
+  res.json({ ok: true, pinRequired: true, token });
+});
+
+app.post('/api/auth/logout', (_req, res) => {
+  res.setHeader('Set-Cookie', 'dp_token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+  res.json({ ok: true });
+});
+
+// Protect all other /api/* endpoints when DROIDPLAY_PIN is set
+app.use('/api', (req, res, next) => {
+  if (isAuthorized(req)) return next();
+  res.status(401).json({ ok: false, error: '접속 PIN 인증이 필요합니다.', authRequired: true });
+});
 
 const storage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, UPLOAD_DIR),
@@ -30,7 +117,7 @@ const storage = multer.diskStorage({
 
 const upload = multer({
   storage,
-  limits: { fileSize: 1024 * 1024 * 1024 }, // up to 1GB APK
+  limits: { fileSize: 1024 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if (!file.originalname.toLowerCase().endsWith('.apk')) {
       return cb(new Error('.apk 파일만 업로드할 수 있습니다.'));
@@ -39,12 +126,17 @@ const upload = multer({
   },
 });
 
-// --- REST API ---
+// --- Protected REST API ---
 
 app.get('/api/status', async (_req, res) => {
   try {
     const status = await adb.getStatus();
-    res.json({ ok: true, ...status });
+    res.json({
+      ok: true,
+      ...status,
+      pinProtected: Boolean(activePin),
+      remoteUrl: publicRemoteUrl,
+    });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
   }
@@ -101,7 +193,6 @@ app.post('/api/apk/install', (req, res) => {
     } catch (err) {
       res.status(400).json({ ok: false, error: err.message });
     } finally {
-      // Remove uploaded APK temp file after install to keep disk clean
       fs.unlink(filePath, () => {});
     }
   });
@@ -148,9 +239,15 @@ app.post('/api/input', async (req, res) => {
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws/stream' });
 
-wss.on('connection', async (ws) => {
+wss.on('connection', async (ws, req) => {
+  if (!isAuthorized(req)) {
+    ws.close(4401, 'Unauthorized');
+    return;
+  }
+
   let streaming = true;
-  let targetFps = 12;
+  let targetFps = 15;
+  let streamQuality = 'mobile'; // 'mobile' | 'hd' | 'png'
   let inFlight = false;
 
   const sendJson = (obj) => {
@@ -165,18 +262,18 @@ wss.on('connection', async (ws) => {
     mode: status.mode,
     screenSize: status.screenSize,
     activeApp: status.activeApp,
+    quality: streamQuality,
     ts: Date.now(),
   });
 
-  // Real ADB frame pump (when a real Android/Redroid device is connected)
   const pumpFrame = async () => {
     if (!streaming || ws.readyState !== ws.OPEN) return;
     if (adb.activeSerial && !inFlight) {
       inFlight = true;
       try {
-        const png = await adb.captureScreenPng();
+        const frame = await adb.captureFrame(streamQuality);
         if (ws.readyState === ws.OPEN) {
-          ws.send(png, { binary: true });
+          ws.send(frame, { binary: true });
         }
       } catch (_) {
         // Ignore transient capture errors
@@ -185,7 +282,7 @@ wss.on('connection', async (ws) => {
       }
     }
     if (streaming && ws.readyState === ws.OPEN) {
-      const intervalMs = Math.max(40, Math.round(1000 / Math.max(1, Math.min(30, targetFps))));
+      const intervalMs = Math.max(33, Math.round(1000 / Math.max(1, Math.min(30, targetFps))));
       setTimeout(pumpFrame, intervalMs);
     }
   };
@@ -196,8 +293,13 @@ wss.on('connection', async (ws) => {
       const msg = JSON.parse(raw.toString());
       if (msg.type === 'ping') {
         sendJson({ type: 'pong', clientTs: msg.ts, serverTs: Date.now() });
-      } else if (msg.type === 'config' && typeof msg.fps === 'number') {
-        targetFps = Math.max(1, Math.min(30, msg.fps));
+      } else if (msg.type === 'config') {
+        if (typeof msg.fps === 'number') {
+          targetFps = Math.max(1, Math.min(30, msg.fps));
+        }
+        if (['mobile', 'hd', 'png'].includes(msg.quality)) {
+          streamQuality = msg.quality;
+        }
       } else if (msg.type === 'tap' || msg.type === 'swipe' || msg.type === 'key') {
         const r = await adb.sendInput(msg);
         sendJson({ type: 'input_ack', event: msg.type, mode: r.mode, ts: Date.now() });
@@ -222,8 +324,6 @@ wss.on('connection', async (ws) => {
   });
 });
 
-const os = require('os');
-
 function getLanIPv4Addresses() {
   const nets = os.networkInterfaces();
   const ips = [];
@@ -237,37 +337,63 @@ function getLanIPv4Addresses() {
   return ips;
 }
 
-if (require.main === module) {
-  server.listen(PORT, HOST, async () => {
-    console.log('');
-    console.log('======================================================');
-    console.log('  DroidPlay Host Server 실행 완료!');
-    console.log(`  PC 접속 주소:     http://localhost:${PORT}`);
-    const lanIps = getLanIPv4Addresses();
-    if (lanIps.length > 0) {
-      for (const ip of lanIps) {
-        console.log(`  iPhone 입력 주소: http://${ip}:${PORT}`);
-      }
+async function autoConnectEmulators() {
+  const devices = await adb.listDevices();
+  if (devices.length === 0) {
+    for (const target of ['127.0.0.1:5555', '127.0.0.1:5565', '127.0.0.1:5575', '127.0.0.1:7555', '127.0.0.1:16384']) {
+      try {
+        const res = await adb.connectTcp(target);
+        if (res.connected) {
+          console.log(`[DroidPlay] Android 에뮬레이터 자동 연결됨: ${target}`);
+          return target;
+        }
+      } catch (_) {}
     }
-    console.log(`  ADB 경로:         ${adb.adbBin}`);
-    console.log('======================================================');
+    return null;
+  }
+  console.log(`[DroidPlay] Android 장치 연결됨: ${devices.map((d) => d.serial).join(', ')}`);
+  return devices[0].serial;
+}
 
-    // Auto-detect running local Android emulators (BlueStacks, LDPlayer, MuMu, Redroid)
-    const devices = await adb.listDevices();
-    if (devices.length === 0) {
-      for (const target of ['127.0.0.1:5555', '127.0.0.1:5565', '127.0.0.1:7555', '127.0.0.1:16384']) {
-        try {
-          const res = await adb.connectTcp(target);
-          if (res.connected) {
-            console.log(`[DroidPlay] Android 에뮬레이터 자동 연결됨: ${target}`);
-            break;
-          }
-        } catch (_) {}
+function setPin(pin) {
+  activePin = String(pin || '').trim();
+}
+
+function setRemoteUrl(url) {
+  publicRemoteUrl = url || null;
+}
+
+function startServer(port = PORT, host = HOST) {
+  return new Promise((resolve) => {
+    server.listen(port, host, async () => {
+      console.log('');
+      console.log('======================================================');
+      console.log('  DroidPlay Host Server 실행 완료!');
+      console.log(`  PC 접속 주소:     http://localhost:${port}`);
+      for (const ip of getLanIPv4Addresses()) {
+        console.log(`  집 Wi-Fi 주소:    http://${ip}:${port}`);
       }
-    } else {
-      console.log(`[DroidPlay] Android 장치 연결됨: ${devices.map((d) => d.serial).join(', ')}`);
-    }
+      console.log(`  ADB 경로:         ${adb.adbBin}`);
+      if (activePin) {
+        console.log(`  보안 PIN 잠금:    활성화됨 (${activePin})`);
+      }
+      console.log('======================================================');
+      await autoConnectEmulators();
+      resolve(server);
+    });
   });
 }
 
-module.exports = { app, server, adb };
+if (require.main === module) {
+  startServer(PORT, HOST);
+}
+
+module.exports = {
+  app,
+  server,
+  adb,
+  startServer,
+  setPin,
+  setRemoteUrl,
+  autoConnectEmulators,
+};

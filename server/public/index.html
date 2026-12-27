@@ -152,17 +152,41 @@
           <button class="nav-btn" data-key="HOME" type="button">○ 홈</button>
           <button class="nav-btn" data-key="RECENTS" type="button">▢ 최근 앱</button>
           <div class="fps-control">
-            <label for="fps-select" class="mono-meta">STREAM</label>
+            <select id="quality-select" aria-label="스트림 화질">
+              <option value="mobile" selected>540p 고속</option>
+              <option value="hd">720p HD</option>
+              <option value="png">원본 PNG</option>
+            </select>
             <select id="fps-select" aria-label="스트림 프레임레이트">
-              <option value="8">8 FPS</option>
-              <option value="12" selected>12 FPS</option>
-              <option value="20">20 FPS</option>
+              <option value="10">10 FPS</option>
+              <option value="15" selected>15 FPS</option>
+              <option value="24">24 FPS</option>
               <option value="30">30 FPS</option>
             </select>
           </div>
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- Remote PIN Unlock Modal -->
+  <div id="pin-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pin-modal-title">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <h2 id="pin-modal-title">원격 접속 보안 PIN 입력</h2>
+      </div>
+      <p class="modal-desc">
+        외부(5G/LTE) 접속 보호를 위해 PC의 <strong>DroidPlay Remote</strong> 검은 창에 표시된 6자리 PIN 번호를 입력해 주세요.
+      </p>
+      <form id="pin-login-form" class="modal-form">
+        <label for="pin-input">보안 PIN (6자리 숫자)</label>
+        <div class="input-row">
+          <input id="pin-input" type="password" inputmode="numeric" pattern="[0-9]*" placeholder="예: 482913" autocomplete="one-time-code" required />
+          <button id="btn-pin-submit" class="primary-btn" type="submit">잠금 해제</button>
+        </div>
+      </form>
+      <div id="pin-error" class="feedback-banner error hidden"></div>
+    </div>
   </div>
 
   <!-- ADB Connection Modal -->
@@ -173,7 +197,7 @@
         <button id="btn-close-modal" class="ghost-btn" type="button">닫기</button>
       </div>
       <p class="modal-desc">
-        Docker Redroid(<code>redroid:5555</code> 또는 <code>127.0.0.1:5555</code>)나 무선 디버깅이 켜진 Android 기기 주소를 입력하면 실제 Android에 APK가 설치되고 화면이 스트리밍됩니다.
+        블루스택(<code>127.0.0.1:5555</code> 또는 <code>127.0.0.1:5565</code>), LD플레이어, Docker Redroid나 무선 디버깅 Android 기기 주소를 입력하면 실제 Android에 APK가 설치되고 화면이 스트리밍됩니다.
       </p>
 
       <form id="adb-connect-form" class="modal-form">

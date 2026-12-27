@@ -24,7 +24,12 @@
     idleOverlay: document.getElementById('idle-overlay'),
     btnQuickLaunch: document.getElementById('btn-quick-launch'),
     gamepadOverlay: document.getElementById('gamepad-overlay'),
+    qualitySelect: document.getElementById('quality-select'),
     fpsSelect: document.getElementById('fps-select'),
+    pinModal: document.getElementById('pin-modal'),
+    pinLoginForm: document.getElementById('pin-login-form'),
+    pinInput: document.getElementById('pin-input'),
+    pinError: document.getElementById('pin-error'),
     btnAdbModal: document.getElementById('btn-adb-modal'),
     adbModal: document.getElementById('adb-modal'),
     btnCloseModal: document.getElementById('btn-close-modal'),
@@ -46,6 +51,8 @@
     fps: 60,
     lastFrameUrl: null,
     keysPressed: new Set(),
+    token: localStorage.getItem('droidplay_token') || '',
+    authenticated: false,
   };
 
   function formatBytes(bytes) {
@@ -61,12 +68,36 @@
     el.classList.remove('hidden');
   }
 
+  function openPinModal(errMsg) {
+    els.pinModal.classList.remove('hidden');
+    if (errMsg) {
+      showFeedback(els.pinError, errMsg, 'error');
+    } else {
+      els.pinError.classList.add('hidden');
+    }
+    setTimeout(() => els.pinInput.focus(), 50);
+  }
+
+  async function apiFetch(url, opts = {}) {
+    const headers = new Headers(opts.headers || {});
+    if (state.token) {
+      headers.set('Authorization', `Bearer ${state.token}`);
+    }
+    const res = await fetch(url, { ...opts, headers });
+    if (res.status === 401) {
+      state.authenticated = false;
+      openPinModal('PIN 인증이 필요합니다.');
+      throw new Error('PIN 인증이 필요합니다.');
+    }
+    return res;
+  }
+
   // --- API calls ---
   async function refreshStatusAndApps() {
     try {
       const [statusRes, appsRes] = await Promise.all([
-        fetch('/api/status').then((r) => r.json()),
-        fetch('/api/apps').then((r) => r.json()),
+        apiFetch('/api/status').then((r) => r.json()),
+        apiFetch('/api/apps').then((r) => r.json()),
       ]);
 
       if (statusRes.ok) {
@@ -81,7 +112,7 @@
         syncStageState();
       }
     } catch (err) {
-      els.statusLabel.textContent = '서버 오프라인';
+      els.statusLabel.textContent = '인증 또는 연결 필요';
       els.statusDot.classList.remove('online');
     }
   }
@@ -202,7 +233,7 @@
         return;
       }
 
-      const raw = await fetch(`/api/apps/${encodeURIComponent(packageName)}/launch`, {
+      const raw = await apiFetch(`/api/apps/${encodeURIComponent(packageName)}/launch`, {
         method: 'POST',
       });
       if (!raw.ok) throw new Error(`실행 요청 실패 (HTTP ${raw.status})`);
@@ -223,7 +254,7 @@
     if (state.ws && state.ws.readyState === WebSocket.OPEN) {
       sendWs({ type: 'stop', packageName: pkg });
     } else {
-      await fetch(`/api/apps/${encodeURIComponent(pkg)}/stop`, {
+      await apiFetch(`/api/apps/${encodeURIComponent(pkg)}/stop`, {
         method: 'POST',
       }).catch(() => {});
     }
@@ -234,7 +265,7 @@
 
   async function uninstallApp(packageName, appName) {
     try {
-      const res = await fetch(`/api/apps/${encodeURIComponent(packageName)}`, {
+      const res = await apiFetch(`/api/apps/${encodeURIComponent(packageName)}`, {
         method: 'DELETE',
       }).then((r) => r.json());
       if (!res.ok) throw new Error(res.error || '삭제 실패');
@@ -264,6 +295,9 @@
 
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/api/apk/install');
+    if (state.token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${state.token}`);
+    }
 
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable) {
@@ -334,14 +368,26 @@
   });
 
   // --- WebSocket Stream & Low-Latency Input ---
+  function sendStreamConfig() {
+    sendWs({
+      type: 'config',
+      fps: Number(els.fpsSelect.value) || 15,
+      quality: els.qualitySelect ? els.qualitySelect.value : 'mobile',
+    });
+  }
+
   function connectWebSocket() {
+    if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${location.host}/ws/stream`);
+    const tokenQuery = state.token ? `?token=${encodeURIComponent(state.token)}` : '';
+    const ws = new WebSocket(`${proto}//${location.host}/ws/stream${tokenQuery}`);
     ws.binaryType = 'blob';
     state.ws = ws;
 
     ws.onopen = () => {
-      sendWs({ type: 'config', fps: Number(els.fpsSelect.value) || 12 });
+      sendStreamConfig();
     };
 
     ws.onmessage = (ev) => {
@@ -361,7 +407,12 @@
       } catch (_) {}
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
+      state.ws = null;
+      if (ev.code === 4401) {
+        openPinModal('원격 보안 PIN 인증이 필요합니다.');
+        return;
+      }
       setTimeout(connectWebSocket, 2500);
     };
   }
@@ -489,8 +540,36 @@
     }
   });
   els.fpsSelect.addEventListener('change', () => {
-    sendWs({ type: 'config', fps: Number(els.fpsSelect.value) || 12 });
+    sendStreamConfig();
     updateTelemetry();
+  });
+  if (els.qualitySelect) {
+    els.qualitySelect.addEventListener('change', sendStreamConfig);
+  }
+
+  els.pinLoginForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const pin = els.pinInput.value.trim();
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin }),
+      }).then((r) => r.json());
+      if (!res.ok) {
+        showFeedback(els.pinError, res.error || 'PIN 번호가 올바르지 않습니다.', 'error');
+        return;
+      }
+      state.token = res.token || '';
+      if (state.token) localStorage.setItem('droidplay_token', state.token);
+      state.authenticated = true;
+      els.pinInput.value = '';
+      els.pinModal.classList.add('hidden');
+      connectWebSocket();
+      await refreshStatusAndApps();
+    } catch (err) {
+      showFeedback(els.pinError, '서버 연결 오류: ' + err.message, 'error');
+    }
   });
 
   els.btnAdbModal.addEventListener('click', () => {
@@ -507,7 +586,7 @@
     const address = els.adbAddressInput.value.trim();
     showFeedback(els.adbModalResult, `${address} 연결 시도 중…`);
     try {
-      const res = await fetch('/api/adb/connect', {
+      const res = await apiFetch('/api/adb/connect', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ address }),
@@ -527,7 +606,7 @@
   });
 
   els.btnAdbDisconnect.addEventListener('click', async () => {
-    await fetch('/api/adb/disconnect', { method: 'POST' }).catch(() => {});
+    await apiFetch('/api/adb/disconnect', { method: 'POST' }).catch(() => {});
     showFeedback(els.adbModalResult, 'ADB 연결이 해제되었습니다. 가상 데모 모드로 전환됩니다.');
     await refreshStatusAndApps();
   });
@@ -708,6 +787,21 @@
   })();
 
   // Boot
-  connectWebSocket();
-  refreshStatusAndApps();
+  async function boot() {
+    try {
+      const headers = state.token ? { Authorization: `Bearer ${state.token}` } : {};
+      const auth = await fetch('/api/auth/status', { headers }).then((r) => r.json());
+      if (auth.pinRequired && !auth.authenticated) {
+        openPinModal();
+        return;
+      }
+      state.authenticated = true;
+      connectWebSocket();
+      await refreshStatusAndApps();
+    } catch (_) {
+      connectWebSocket();
+      refreshStatusAndApps();
+    }
+  }
+  boot();
 })();
