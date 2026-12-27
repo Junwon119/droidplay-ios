@@ -236,7 +236,7 @@ class AdbManager {
     const devices = await this.listDevices();
     if (devices.length > 0 && this.activeSerial) {
       const { stdout, stderr } = await this._runAdb(['install', '-r', '-g', filePath], {
-        timeout: 180000,
+        timeout: 360000,
       });
       const out = `${stdout}\n${stderr}`.trim();
       if (!/Success/i.test(out)) {

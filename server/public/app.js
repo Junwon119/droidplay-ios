@@ -276,8 +276,41 @@
     }
   }
 
-  // --- APK Upload & Install ---
-  function uploadApkFile(file) {
+  // --- Chunked APK Upload & Async Install (supports multi-GB APKs over Cloudflare Tunnel) ---
+  function sendChunkWithProgress(uploadId, index, blob, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', `/api/apk/upload/${encodeURIComponent(uploadId)}/chunk?index=${index}`);
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      if (state.token) {
+        xhr.setRequestHeader('Authorization', `Bearer ${state.token}`);
+      }
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && onProgress) onProgress(ev.loaded);
+      };
+      xhr.onload = () => {
+        if (xhr.status === 401) {
+          openPinModal('PIN 인증이 만료되었습니다. 다시 입력해 주세요.');
+          return reject(new Error('PIN 인증이 필요합니다.'));
+        }
+        try {
+          const data = JSON.parse(xhr.responseText);
+          if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+            return resolve(data);
+          }
+          reject(new Error(data.error || `청크 전송 실패 (HTTP ${xhr.status})`));
+        } catch (_) {
+          reject(new Error(`청크 전송 실패 (HTTP ${xhr.status})`));
+        }
+      };
+      xhr.onerror = () => reject(new Error('모바일 네트워크 연결이 잠시 끊겼습니다.'));
+      xhr.ontimeout = () => reject(new Error('청크 업로드 시간이 초과되었습니다.'));
+      xhr.timeout = 90000;
+      xhr.send(blob);
+    });
+  }
+
+  async function uploadApkFile(file) {
     if (!file) return;
     if (!file.name.toLowerCase().endsWith('.apk')) {
       showFeedback(els.installFeedback, '.apk 확장자 파일만 설치할 수 있습니다.', 'error');
@@ -286,60 +319,101 @@
 
     els.installFeedback.classList.add('hidden');
     els.progressWrap.classList.remove('hidden');
-    els.progressLabel.textContent = `${file.name} 업로드 및 검증 중…`;
+    els.progressLabel.textContent = `${file.name} 분할 업로드 준비 중…`;
     els.progressPct.textContent = '0%';
     els.progressBar.style.width = '0%';
 
-    const formData = new FormData();
-    formData.append('apk', file);
+    try {
+      const initRes = await apiFetch('/api/apk/upload/init', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: file.name, sizeBytes: file.size }),
+      }).then((r) => r.json());
 
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/apk/install');
-    if (state.token) {
-      xhr.setRequestHeader('Authorization', `Bearer ${state.token}`);
+      if (!initRes.ok) {
+        throw new Error(initRes.error || '업로드 세션 생성 실패');
+      }
+
+      const uploadId = initRes.uploadId;
+      const chunkSize = initRes.chunkSize || 12 * 1024 * 1024;
+      const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * chunkSize;
+        const end = Math.min(file.size, start + chunkSize);
+        const slice = file.slice(start, end);
+
+        let lastErr = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            const retryTag = attempt > 1 ? ` (재시도 ${attempt}/3)` : '';
+            els.progressLabel.textContent = `${file.name} 전송 중 (${i + 1}/${totalChunks})${retryTag}`;
+            await sendChunkWithProgress(uploadId, i, slice, (loadedInChunk) => {
+              const totalSent = Math.min(file.size, start + loadedInChunk);
+              const pct = Math.round((totalSent / Math.max(1, file.size)) * 100);
+              els.progressPct.textContent = `${pct}%`;
+              els.progressBar.style.width = `${pct}%`;
+            });
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (attempt < 3) {
+              await new Promise((r) => setTimeout(r, 1200 * attempt));
+            }
+          }
+        }
+        if (lastErr) throw lastErr;
+      }
+
+      els.progressPct.textContent = '100%';
+      els.progressBar.style.width = '100%';
+      els.progressLabel.textContent = 'APK 패키지 분석 및 Android 설치 중…';
+
+      const finishRes = await apiFetch(`/api/apk/upload/${encodeURIComponent(uploadId)}/finish`, {
+        method: 'POST',
+      }).then((r) => r.json());
+      if (!finishRes.ok) {
+        throw new Error(finishRes.error || 'APK 설치 시작 실패');
+      }
+
+      // Poll async install job so huge APKs never hit Cloudflare 100s timeout
+      let finalData = null;
+      for (let poll = 0; poll < 360; poll++) {
+        await new Promise((r) => setTimeout(r, 800));
+        const jobRes = await apiFetch(`/api/apk/install-jobs/${encodeURIComponent(finishRes.jobId)}`).then((r) => r.json());
+        if (jobRes.status === 'done') {
+          finalData = jobRes;
+          break;
+        }
+        if (jobRes.status === 'error' || jobRes.ok === false) {
+          throw new Error(jobRes.error || 'APK 설치에 실패했습니다.');
+        }
+        if (jobRes.message) {
+          els.progressLabel.textContent = jobRes.message;
+        }
+      }
+
+      if (!finalData) {
+        throw new Error('APK 설치 대기 시간이 초과되었습니다.');
+      }
+
+      els.progressWrap.classList.add('hidden');
+      const meta = finalData.apk;
+      const modeLabel = finalData.mode === 'adb' ? '실제 ADB Android에 설치 완료' : '가상 런타임에 등록 완료';
+      showFeedback(
+        els.installFeedback,
+        `✓ ${meta.appName} (${meta.packageName} v${meta.versionName}, ABI: ${meta.abis.join(', ')}) — ${modeLabel}`,
+        'success'
+      );
+      await refreshStatusAndApps();
+      if (finalData.app && finalData.app.packageName) {
+        await launchApp(finalData.app.packageName);
+      }
+    } catch (err) {
+      els.progressWrap.classList.add('hidden');
+      showFeedback(els.installFeedback, err.message || 'APK 업로드 중 오류가 발생했습니다.', 'error');
     }
-
-    xhr.upload.onprogress = (ev) => {
-      if (ev.lengthComputable) {
-        const pct = Math.round((ev.loaded / ev.total) * 100);
-        els.progressPct.textContent = `${pct}%`;
-        els.progressBar.style.width = `${pct}%`;
-        if (pct === 100) {
-          els.progressLabel.textContent = 'Android 패키지 분석 및 설치 중…';
-        }
-      }
-    };
-
-    xhr.onload = async () => {
-      els.progressWrap.classList.add('hidden');
-      try {
-        const data = JSON.parse(xhr.responseText);
-        if (!data.ok) {
-          showFeedback(els.installFeedback, data.error || 'APK 설치에 실패했습니다.', 'error');
-          return;
-        }
-        const meta = data.apk;
-        const modeLabel = data.mode === 'adb' ? '실제 ADB Android에 설치 완료' : '가상 런타임에 등록 완료';
-        showFeedback(
-          els.installFeedback,
-          `✓ ${meta.appName} (${meta.packageName} v${meta.versionName}, ABI: ${meta.abis.join(', ')}) — ${modeLabel}`,
-          'success'
-        );
-        await refreshStatusAndApps();
-        if (data.app && data.app.packageName) {
-          await launchApp(data.app.packageName);
-        }
-      } catch (err) {
-        showFeedback(els.installFeedback, '서버 응답을 해석할 수 없습니다.', 'error');
-      }
-    };
-
-    xhr.onerror = () => {
-      els.progressWrap.classList.add('hidden');
-      showFeedback(els.installFeedback, '네트워크 오류로 APK 업로드에 실패했습니다.', 'error');
-    };
-
-    xhr.send(formData);
   }
 
   els.apkInput.addEventListener('change', (e) => {

@@ -173,6 +173,69 @@ async function run() {
     });
     setPin('');
     console.log('[test] PIN lock + token login + authenticated WS OK');
+
+    // 8. Chunked upload + idempotent retry + async install job polling
+    const chunkedApkPath = path.join(os.tmpdir(), `ChunkedRPG-${Date.now()}.apk`);
+    createSampleApk(chunkedApkPath);
+    const fullBytes = fs.readFileSync(chunkedApkPath);
+    fs.unlinkSync(chunkedApkPath);
+
+    const init = await fetch(`${base}/api/apk/upload/init`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ filename: 'ChunkedRPG.apk', sizeBytes: fullBytes.length }),
+    }).then((r) => r.json());
+    assert.strictEqual(init.ok, true);
+
+    const mid = Math.floor(fullBytes.length / 2);
+    const part0 = fullBytes.subarray(0, mid);
+    const part1 = fullBytes.subarray(mid);
+
+    const c0 = await fetch(`${base}/api/apk/upload/${init.uploadId}/chunk?index=0`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: part0,
+    }).then((r) => r.json());
+    assert.strictEqual(c0.ok, true);
+
+    // Retry chunk 0 (idempotency test)
+    const c0Retry = await fetch(`${base}/api/apk/upload/${init.uploadId}/chunk?index=0`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: part0,
+    }).then((r) => r.json());
+    assert.strictEqual(c0Retry.ok, true);
+    assert.strictEqual(c0Retry.receivedBytes, part0.length);
+
+    const c1 = await fetch(`${base}/api/apk/upload/${init.uploadId}/chunk?index=1`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: part1,
+    }).then((r) => r.json());
+    assert.strictEqual(c1.ok, true);
+    assert.strictEqual(c1.receivedBytes, fullBytes.length);
+
+    const fin = await fetch(`${base}/api/apk/upload/${init.uploadId}/finish`, {
+      method: 'POST',
+    }).then((r) => r.json());
+    assert.strictEqual(fin.ok, true);
+    assert.ok(fin.jobId);
+
+    let jobDone = null;
+    for (let i = 0; i < 30; i++) {
+      await new Promise((r) => setTimeout(r, 100));
+      const j = await fetch(`${base}/api/apk/install-jobs/${fin.jobId}`).then((r) => r.json());
+      if (j.status === 'done') {
+        jobDone = j;
+        break;
+      }
+      assert.notStrictEqual(j.status, 'error', `Chunked install failed: ${j.error}`);
+    }
+    assert.ok(jobDone && jobDone.ok, 'Expected chunked install job to complete');
+    assert.strictEqual(jobDone.apk.hasManifest, true);
+    await fetch(`${base}/api/apps/${encodeURIComponent(jobDone.app.packageName)}`, { method: 'DELETE' });
+    console.log('[test] Chunked upload + retry + async install job OK');
+
     console.log('ALL TESTS PASSED');
   } finally {
     server.close();

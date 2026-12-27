@@ -33,80 +33,104 @@ function findAapt2() {
 }
 
 /**
- * Inspect ZIP central directory filenames lightly (zero external deps)
- * to confirm APK structure (AndroidManifest.xml, classes.dex, lib/ ABIs).
+ * Inspect ZIP central directory filenames using bounded fd reads (zero external deps)
+ * so multi-GB game APKs are validated in milliseconds without loading into RAM.
  */
 function inspectApkZipEntries(filePath) {
-  const buf = fs.readFileSync(filePath);
-  if (buf.length < 22) {
-    throw new Error('파일이 너무 작아 유효한 APK(ZIP)가 아닙니다.');
-  }
-  // Check PK\x03\x04 local header or PK\x05\x06 EOCD
-  if (buf[0] !== 0x50 || buf[1] !== 0x4b) {
-    throw new Error('유효한 APK(ZIP) 헤더가 아닙니다. (.apk 파일을 선택해 주세요)');
-  }
-
-  // Locate End of Central Directory (EOCD) signature 0x06054b50 from end
-  let eocdOffset = -1;
-  const minOffset = Math.max(0, buf.length - 65557);
-  for (let i = buf.length - 22; i >= minOffset; i--) {
-    if (
-      buf[i] === 0x50 &&
-      buf[i + 1] === 0x4b &&
-      buf[i + 2] === 0x05 &&
-      buf[i + 3] === 0x06
-    ) {
-      eocdOffset = i;
-      break;
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const stat = fs.fstatSync(fd);
+    const fileSize = stat.size;
+    if (fileSize < 22) {
+      throw new Error('파일이 너무 작아 유효한 APK(ZIP)가 아닙니다.');
     }
-  }
 
-  const entries = [];
-  if (eocdOffset !== -1) {
-    const cdSize = buf.readUInt32LE(eocdOffset + 12);
-    const cdOffset = buf.readUInt32LE(eocdOffset + 16);
-    let pos = cdOffset;
-    const end = Math.min(buf.length, cdOffset + cdSize);
+    const head = Buffer.alloc(4);
+    fs.readSync(fd, head, 0, 4, 0);
+    if (head[0] !== 0x50 || head[1] !== 0x4b) {
+      throw new Error('유효한 APK(ZIP) 헤더가 아닙니다. (.apk 파일을 선택해 주세요)');
+    }
 
-    while (pos + 46 <= end) {
+    const tailLen = Math.min(fileSize, 65557);
+    const tailOffset = fileSize - tailLen;
+    const tail = Buffer.alloc(tailLen);
+    fs.readSync(fd, tail, 0, tailLen, tailOffset);
+
+    let eocdPos = -1;
+    for (let i = tailLen - 22; i >= 0; i--) {
       if (
-        buf[pos] !== 0x50 ||
-        buf[pos + 1] !== 0x4b ||
-        buf[pos + 2] !== 0x01 ||
-        buf[pos + 3] !== 0x02
+        tail[i] === 0x50 &&
+        tail[i + 1] === 0x4b &&
+        tail[i + 2] === 0x05 &&
+        tail[i + 3] === 0x06
       ) {
+        eocdPos = i;
         break;
       }
-      const nameLen = buf.readUInt16LE(pos + 28);
-      const extraLen = buf.readUInt16LE(pos + 30);
-      const commentLen = buf.readUInt16LE(pos + 32);
-      const name = buf.toString('utf8', pos + 46, pos + 46 + nameLen);
-      entries.push(name);
-      pos += 46 + nameLen + extraLen + commentLen;
     }
-  }
 
-  const hasManifest = entries.includes('AndroidManifest.xml');
-  const dexCount = entries.filter((e) => /^classes\d*\.dex$/.test(e)).length;
-  const abis = new Set();
-  for (const e of entries) {
-    const m = e.match(/^lib\/([^/]+)\//);
-    if (m) abis.add(m[1]);
-  }
+    const entries = [];
+    if (eocdPos !== -1) {
+      const cdSize = tail.readUInt32LE(eocdPos + 12);
+      const cdOffset = tail.readUInt32LE(eocdPos + 16);
+      // Cap central directory buffer to 32MB safety ceiling
+      if (cdSize > 0 && cdSize <= 32 * 1024 * 1024 && cdOffset + cdSize <= fileSize) {
+        const cdBuf = Buffer.alloc(cdSize);
+        fs.readSync(fd, cdBuf, 0, cdSize, cdOffset);
+        let pos = 0;
+        while (pos + 46 <= cdBuf.length) {
+          if (
+            cdBuf[pos] !== 0x50 ||
+            cdBuf[pos + 1] !== 0x4b ||
+            cdBuf[pos + 2] !== 0x01 ||
+            cdBuf[pos + 3] !== 0x02
+          ) {
+            break;
+          }
+          const nameLen = cdBuf.readUInt16LE(pos + 28);
+          const extraLen = cdBuf.readUInt16LE(pos + 30);
+          const commentLen = cdBuf.readUInt16LE(pos + 32);
+          const name = cdBuf.toString('utf8', pos + 46, pos + 46 + nameLen);
+          entries.push(name);
+          pos += 46 + nameLen + extraLen + commentLen;
+        }
+      }
+    }
 
-  return {
-    entryCount: entries.length,
-    hasManifest,
-    dexCount,
-    abis: Array.from(abis),
-  };
+    const hasManifest = entries.includes('AndroidManifest.xml');
+    const dexCount = entries.filter((e) => /^classes\d*\.dex$/.test(e)).length;
+    const abis = new Set();
+    for (const e of entries) {
+      const m = e.match(/^lib\/([^/]+)\//);
+      if (m) abis.add(m[1]);
+    }
+
+    return {
+      entryCount: entries.length,
+      hasManifest,
+      dexCount,
+      abis: Array.from(abis),
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function hashFileStream(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex').slice(0, 16)));
+    stream.on('error', reject);
+  });
 }
 
 async function parseWithAapt2(filePath) {
   for (const bin of findAapt2()) {
     try {
       const { stdout } = await execFileAsync(bin, ['dump', 'badging', filePath], {
-        timeout: 15000,
+        timeout: 25000,
         maxBuffer: 4 * 1024 * 1024,
       });
 
@@ -148,14 +172,11 @@ async function parseWithAapt2(filePath) {
 
 async function parseApkFile(filePath, originalFilename = 'app.apk') {
   const stat = fs.statSync(filePath);
-  const sha256 = crypto
-    .createHash('sha256')
-    .update(fs.readFileSync(filePath))
-    .digest('hex')
-    .slice(0, 16);
-
   const zipInfo = inspectApkZipEntries(filePath);
-  const aaptInfo = await parseWithAapt2(filePath);
+  const [sha256, aaptInfo] = await Promise.all([
+    hashFileStream(filePath),
+    parseWithAapt2(filePath),
+  ]);
 
   const baseName = path
     .basename(originalFilename, path.extname(originalFilename))

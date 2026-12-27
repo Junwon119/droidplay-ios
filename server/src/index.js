@@ -170,6 +170,125 @@ app.get('/api/apps', async (_req, res) => {
   }
 });
 
+// Chunked APK upload sessions & async install jobs (bypasses Cloudflare 100MB / 100s limits)
+const uploadSessions = new Map();
+const installJobs = new Map();
+const CHUNK_SIZE_BYTES = 12 * 1024 * 1024; // 12 MB per chunk
+
+app.post('/api/apk/upload/init', (req, res) => {
+  const originalName = String(req.body?.filename || '').trim();
+  const sizeBytes = Number(req.body?.sizeBytes || 0);
+  if (!originalName || !originalName.toLowerCase().endsWith('.apk')) {
+    return res.status(400).json({ ok: false, error: '.apk 파일만 업로드할 수 있습니다.' });
+  }
+  const uploadId = crypto.randomBytes(12).toString('hex');
+  const safe = path.basename(originalName).replace(/[^a-zA-Z0-9._-]/g, '_');
+  const filePath = path.join(UPLOAD_DIR, `chunked-${uploadId}-${safe}`);
+  fs.writeFileSync(filePath, Buffer.alloc(0));
+
+  uploadSessions.set(uploadId, {
+    uploadId,
+    originalName,
+    filePath,
+    sizeBytes,
+    receivedBytes: 0,
+    nextIndex: 0,
+    createdAt: Date.now(),
+  });
+
+  res.json({ ok: true, uploadId, chunkSize: CHUNK_SIZE_BYTES });
+});
+
+app.post(
+  '/api/apk/upload/:uploadId/chunk',
+  express.raw({ type: '*/*', limit: '25mb' }),
+  (req, res) => {
+    const session = uploadSessions.get(req.params.uploadId);
+    if (!session) {
+      return res.status(404).json({ ok: false, error: '업로드 세션을 찾을 수 없습니다.' });
+    }
+    const index = Number(req.query.index ?? session.nextIndex);
+    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+      return res.status(400).json({ ok: false, error: '빈 청크 데이터입니다.' });
+    }
+    // Idempotent retry handling if client re-sends the previous chunk after a network drop
+    if (index === session.nextIndex - 1) {
+      return res.json({ ok: true, receivedBytes: session.receivedBytes, nextIndex: session.nextIndex });
+    }
+    if (index !== session.nextIndex) {
+      return res.status(409).json({
+        ok: false,
+        error: `청크 순서 불일치 (기대: ${session.nextIndex}, 수신: ${index})`,
+      });
+    }
+
+    try {
+      fs.appendFileSync(session.filePath, req.body);
+      session.receivedBytes += req.body.length;
+      session.nextIndex += 1;
+      res.json({ ok: true, receivedBytes: session.receivedBytes, nextIndex: session.nextIndex });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err.message });
+    }
+  }
+);
+
+app.post('/api/apk/upload/:uploadId/finish', (req, res) => {
+  const session = uploadSessions.get(req.params.uploadId);
+  if (!session) {
+    return res.status(404).json({ ok: false, error: '업로드 세션을 찾을 수 없습니다.' });
+  }
+  uploadSessions.delete(req.params.uploadId);
+
+  const jobId = crypto.randomBytes(10).toString('hex');
+  const job = {
+    jobId,
+    status: 'parsing',
+    message: 'APK 패키지 구조 및 ABI 분석 중…',
+    createdAt: Date.now(),
+  };
+  installJobs.set(jobId, job);
+
+  // Run parse + adb install asynchronously so Cloudflare never hits its 100s HTTP timeout
+  (async () => {
+    try {
+      const apkMeta = await parseApkFile(session.filePath, session.originalName);
+      job.status = 'installing';
+      job.message = `${apkMeta.appName} Android에 설치 중… (큰 게임은 1~2분 걸릴 수 있습니다)`;
+      const installResult = await adb.installApk(session.filePath, apkMeta);
+      job.status = 'done';
+      job.result = {
+        ok: true,
+        mode: installResult.mode,
+        output: installResult.output,
+        apk: apkMeta,
+        app: installResult.app,
+      };
+    } catch (err) {
+      job.status = 'error';
+      job.error = err.message || 'APK 설치 중 오류가 발생했습니다.';
+    } finally {
+      fs.unlink(session.filePath, () => {});
+    }
+  })();
+
+  res.json({ ok: true, jobId });
+});
+
+app.get('/api/apk/install-jobs/:jobId', (req, res) => {
+  const job = installJobs.get(req.params.jobId);
+  if (!job) {
+    return res.status(404).json({ ok: false, error: '설치 작업 정보를 찾을 수 없습니다.' });
+  }
+  if (job.status === 'done') {
+    return res.json({ ok: true, status: 'done', ...job.result });
+  }
+  if (job.status === 'error') {
+    return res.json({ ok: false, status: 'error', error: job.error });
+  }
+  return res.json({ ok: true, status: job.status, message: job.message });
+});
+
 app.post('/api/apk/install', (req, res) => {
   upload.single('apk')(req, res, async (uploadErr) => {
     if (uploadErr) {
@@ -364,7 +483,17 @@ function setRemoteUrl(url) {
 }
 
 function startServer(port = PORT, host = HOST) {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
+    server.once('error', (err) => {
+      if (err.code === 'EADDRINUSE') {
+        console.error('');
+        console.error(`[오류] 포트 ${port}이(가) 이미 사용 중입니다!`);
+        console.error('이전에 켜둔 검은 DroidPlay CMD 창을 먼저 닫고 다시 실행해 주세요.');
+        console.error('');
+        process.exit(1);
+      }
+      reject(err);
+    });
     server.listen(port, host, async () => {
       console.log('');
       console.log('======================================================');
