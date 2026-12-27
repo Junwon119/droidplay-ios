@@ -222,9 +222,51 @@ wss.on('connection', async (ws) => {
   });
 });
 
+const os = require('os');
+
+function getLanIPv4Addresses() {
+  const nets = os.networkInterfaces();
+  const ips = [];
+  for (const name of Object.keys(nets)) {
+    for (const net of nets[name] || []) {
+      if (net.family === 'IPv4' && !net.internal) {
+        ips.push(net.address);
+      }
+    }
+  }
+  return ips;
+}
+
 if (require.main === module) {
-  server.listen(PORT, HOST, () => {
-    console.log(`[DroidPlay Host] Listening on http://${HOST}:${PORT}`);
+  server.listen(PORT, HOST, async () => {
+    console.log('');
+    console.log('======================================================');
+    console.log('  DroidPlay Host Server 실행 완료!');
+    console.log(`  PC 접속 주소:     http://localhost:${PORT}`);
+    const lanIps = getLanIPv4Addresses();
+    if (lanIps.length > 0) {
+      for (const ip of lanIps) {
+        console.log(`  iPhone 입력 주소: http://${ip}:${PORT}`);
+      }
+    }
+    console.log(`  ADB 경로:         ${adb.adbBin}`);
+    console.log('======================================================');
+
+    // Auto-detect running local Android emulators (BlueStacks, LDPlayer, MuMu, Redroid)
+    const devices = await adb.listDevices();
+    if (devices.length === 0) {
+      for (const target of ['127.0.0.1:5555', '127.0.0.1:5565', '127.0.0.1:7555', '127.0.0.1:16384']) {
+        try {
+          const res = await adb.connectTcp(target);
+          if (res.connected) {
+            console.log(`[DroidPlay] Android 에뮬레이터 자동 연결됨: ${target}`);
+            break;
+          }
+        } catch (_) {}
+      }
+    } else {
+      console.log(`[DroidPlay] Android 장치 연결됨: ${devices.map((d) => d.serial).join(', ')}`);
+    }
   });
 }
 

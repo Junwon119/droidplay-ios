@@ -8,16 +8,34 @@ const execFileAsync = promisify(execFile);
 const DATA_FILE = path.join(__dirname, '..', 'uploads', 'installed-apps.json');
 
 function resolveAdbBinary() {
+  const isWin = process.platform === 'win32';
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+  const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+
   const candidates = [
     process.env.ADB_PATH,
-    '/opt/android-sdk/platform-tools/adb',
-    '/usr/bin/adb',
+    ...(isWin
+      ? [
+          path.join(__dirname, '..', 'platform-tools', 'adb.exe'),
+          path.join(localAppData, 'Android', 'Sdk', 'platform-tools', 'adb.exe'),
+          path.join(programFiles, 'BlueStacks_nxt', 'HD-Adb.exe'),
+          path.join(programFiles, 'BlueStacks', 'HD-Adb.exe'),
+          'C:\\LDPlayer\\LDPlayer9\\adb.exe',
+          'C:\\LDPlayer\\LDPlayer4.0\\adb.exe',
+          path.join(programFiles, 'Netease', 'MuMuPlayerGlobal-12.0', 'shell', 'adb.exe'),
+          path.join(programFiles, 'Netease', 'MuMu Player 12', 'shell', 'adb.exe'),
+          path.join(programFilesX86, 'Nox', 'bin', 'nox_adb.exe'),
+          'adb.exe',
+        ]
+      : ['/opt/android-sdk/platform-tools/adb', '/usr/bin/adb']),
     'adb',
   ].filter(Boolean);
+
   for (const c of candidates) {
-    if (c === 'adb' || fs.existsSync(c)) return c;
+    if (c === 'adb' || c === 'adb.exe' || fs.existsSync(c)) return c;
   }
-  return 'adb';
+  return isWin ? 'adb.exe' : 'adb';
 }
 
 class AdbManager {

@@ -3,6 +3,8 @@ name: Build DroidPlay iOS (.ipa)
 on:
   push:
     branches: [main]
+    paths:
+      - 'ios-app/**'
   workflow_dispatch:
 
 permissions:

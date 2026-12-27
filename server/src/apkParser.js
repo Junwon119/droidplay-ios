@@ -7,17 +7,28 @@ const { promisify } = require('util');
 const execFileAsync = promisify(execFile);
 
 function findAapt2() {
+  const isWin = process.platform === 'win32';
+  const exe = isWin ? 'aapt2.exe' : 'aapt2';
   const candidates = [];
-  const sdkRoot = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || '/opt/android-sdk';
-  const buildToolsDir = path.join(sdkRoot, 'build-tools');
-  if (fs.existsSync(buildToolsDir)) {
-    const versions = fs.readdirSync(buildToolsDir).sort().reverse();
-    for (const v of versions) {
-      const bin = path.join(buildToolsDir, v, 'aapt2');
-      if (fs.existsSync(bin)) candidates.push(bin);
+  const sdkRoots = [
+    process.env.ANDROID_HOME,
+    process.env.ANDROID_SDK_ROOT,
+    isWin && process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, 'Android', 'Sdk')
+      : '/opt/android-sdk',
+  ].filter(Boolean);
+
+  for (const sdkRoot of sdkRoots) {
+    const buildToolsDir = path.join(sdkRoot, 'build-tools');
+    if (fs.existsSync(buildToolsDir)) {
+      const versions = fs.readdirSync(buildToolsDir).sort().reverse();
+      for (const v of versions) {
+        const bin = path.join(buildToolsDir, v, exe);
+        if (fs.existsSync(bin)) candidates.push(bin);
+      }
     }
   }
-  candidates.push('aapt2');
+  candidates.push(exe);
   return candidates;
 }
 
